@@ -292,7 +292,7 @@ Hecho en la rama local `fix-streaming-on2-rebased` (4 commits, +841/−39):
 | `cf0cf03` | el arreglo de junio, rebasado |
 | `d707929` | límite de palabra en `regroup_words` |
 | `cd8eb25` | ventana deslizante del buffer mel |
-| `0a040ae` | job de CI `streaming-longrun` |
+| `53c835b` | job de CI `streaming-longrun` |
 
 El rebase sobre `origin/master` (18 commits nuevos desde `b8012f1`) solo dio
 conflictos triviales en `tests/CMakeLists.txt`. `append_mel_frames` seguía
@@ -300,10 +300,11 @@ intacto en upstream.
 
 **Por qué pedían la regresión:** los dos tests acotados llevan `LABEL "model"` y
 el CI corre `ctest -LE model`, así que **no se ejecutaban en ningún sitio**. El
-job nuevo convierte el modelo cache-aware más pequeño
-(`parakeet_realtime_eou_120m-v1`) y los corre, con el mismo patrón opt-in que
-`closed-loop`. Descarga ~480 MB e instala `nemo_toolkit`: el mantenedor puede
-preferir quitarlo.
+job nuevo los corre sobre el modelo cache-aware más pequeño, con el mismo
+patrón opt-in que `server-e2e`. No hace falta NeMo ni convertir nada: el GGUF ya
+está publicado en `mudler/parakeet-cpp-gguf`, que es donde apunta el alias
+`eou-120m` del propio servidor (`realtime_eou_120m-v1-f16.gguf`, 254 MB). Un
+`curl` y un build. Los dos tests pasan en **45 s en CPU** con ese modelo.
 
 Medido sobre `origin/master` (600 s de audio, chunks de 80 ms):
 
