@@ -179,26 +179,94 @@ class StreamingModel:
         if not self._ctx:
             raise RuntimeError(f"parakeet_capi_load (streaming) falló para {gguf}")
 
-    def begin(self, lang: str):
+    def begin(self, lang: str) -> "StreamingSession":
+        """Abre una sesión de dictado. Es lo único que usa el WebSocket."""
+        return StreamingSession(self, lang)
+
+    # --- capa nativa: solo la usa StreamingSession -------------------------
+    def _begin(self, lang: str):
         s = self._lib.parakeet_capi_stream_begin_lang(self._ctx, lang.encode())
         if not s:
             err = self._lib.parakeet_capi_last_error(self._ctx)
             raise RuntimeError("stream_begin falló: " + (err.decode() if err else "?"))
         return s
 
-    def feed(self, stream, samples: np.ndarray) -> dict:
+    def _feed(self, stream, samples: np.ndarray) -> dict:
         arr = np.ascontiguousarray(samples, dtype=np.float32)
         ptr = arr.ctypes.data_as(_FPTR)
         with _INFER_LOCK:
-            doc = _take_json(self._lib, self._lib.parakeet_capi_stream_feed_json(stream, ptr, len(arr)))
-        return doc
+            return _take_json(self._lib, self._lib.parakeet_capi_stream_feed_json(stream, ptr, len(arr)))
 
-    def finalize(self, stream) -> dict:
+    def _finalize(self, stream) -> dict:
         with _INFER_LOCK:
             return _take_json(self._lib, self._lib.parakeet_capi_stream_finalize_json(stream))
 
-    def free(self, stream):
+    def _free(self, stream):
         self._lib.parakeet_capi_stream_free(stream)
+
+
+class StreamingSession:
+    """Una sesión de dictado: dueña del stream nativo y del rollover.
+
+    El rollover corta la sesión nativa al superar PARAKEET_STREAM_MAX_SESSION_S y
+    abre otra, sin que el cliente se entere: el texto pendiente de la sesión
+    vieja se concatena al delta de este chunk, así que quien llame a feed() no
+    tiene que hacer nada. Vive aquí, y no en el handler del WebSocket, porque es
+    política de ciclo de vida del recurso nativo, no del transporte.
+    """
+
+    def __init__(self, model: "StreamingModel", lang: str):
+        self._model = model
+        self._lang = lang
+        self._stream = model._begin(lang)
+        self.fed = 0          # muestras de toda la sesión
+        self.rollovers = 0
+        self._sess_fed = 0    # muestras de la sesión nativa en curso
+
+    @property
+    def audio_s(self) -> float:
+        return self.fed / SAMPLE_RATE
+
+    def feed(self, samples: np.ndarray) -> dict:
+        """Alimenta PCM y devuelve el doc del C-API, más dos claves propias:
+
+        audio_s   segundos de audio de toda la sesión
+        rollover  True si esta llamada cortó y reabrió la sesión nativa
+        """
+        self.fed += len(samples)
+        self._sess_fed += len(samples)
+        doc = self._model._feed(self._stream, samples)
+        doc["audio_s"] = round(self.audio_s, 2)
+        doc["rollover"] = False
+        if self._must_roll(doc):
+            sess_s = self._sess_fed / SAMPLE_RATE
+            tail = self._model._finalize(self._stream).get("text", "")
+            self._model._free(self._stream)
+            self._stream = self._model._begin(self._lang)
+            self._sess_fed = 0
+            self.rollovers += 1
+            doc["text"] = doc.get("text", "") + tail
+            doc["rollover"] = True
+            print(f"[stream] rollover #{self.rollovers} tras {sess_s:.0f}s de sesión "
+                  f"({self.audio_s:.0f}s de conexión)", flush=True)
+        return doc
+
+    def _must_roll(self, doc: dict) -> bool:
+        if STREAM_MAX_SESSION_S <= 0:
+            return False
+        sess_s = self._sess_fed / SAMPLE_RATE
+        if sess_s < STREAM_MAX_SESSION_S:
+            return False
+        # Espera a un <EOU> para no partir una palabra; al doble del tope corta
+        # igualmente (un dictado sin pausas no debe librarse).
+        eou = bool(doc.get("eou", 0)) or bool(_TAG.search(doc.get("text", "")))
+        return eou or sess_s >= 2 * STREAM_MAX_SESSION_S
+
+    def finalize(self) -> dict:
+        return self._model._finalize(self._stream)
+
+    def close(self):
+        self._model._free(self._stream)
 
 
 _ENGINES = {"sherpa": SherpaEngine, "parakeet-cpp": ParakeetCppEngine}
@@ -284,12 +352,9 @@ try:
         except Exception:
             pass
 
-        stream = stream_model.begin(lang)
+        session = stream_model.begin(lang)
         print(f"[stream] conexión nueva (lang={lang})", flush=True)
         t_start = time.time()
-        fed = 0           # muestras de toda la conexión
-        sess_fed = 0      # muestras de la sesión nativa en curso (se reinicia al rollover)
-        rollovers = 0
         next_progress = STREAM_PROGRESS_S
         # ws.receive(timeout=...) devuelve None tanto al cerrar el cliente como al
         # agotarse el timeout: en ambos casos cerramos la sesión (un cliente vivo
@@ -299,55 +364,31 @@ try:
         reason = "cliente cerró"
         try:
             while True:
+                # receive y send levantan la misma excepción al caerse el peer, así
+                # que una sola guarda cubre toda la iteración.
                 try:
                     msg = ws.receive(timeout=recv_timeout)
-                except _WS_CLOSED:
-                    reason = "conexión perdida"
-                    break
-                if msg is None:
-                    reason = "cliente cerró" if recv_timeout is None else f"inactividad >{STREAM_IDLE_TIMEOUT:g}s"
-                    break
-                try:
+                    if msg is None:
+                        reason = "cliente cerró" if recv_timeout is None else f"inactividad >{STREAM_IDLE_TIMEOUT:g}s"
+                        break
                     if isinstance(msg, (bytes, bytearray)):
-                        arr = np.frombuffer(msg, dtype=np.float32)
-                        fed += len(arr)
-                        sess_fed += len(arr)
-                        doc = stream_model.feed(stream, arr)
+                        doc = session.feed(np.frombuffer(msg, dtype=np.float32))
                         text = _TAG.sub(" ", doc.get("text", ""))
                         eou = bool(doc.get("eou", 0)) or bool(_TAG.search(doc.get("text", "")))
                         if text or eou:
                             ws.send(json.dumps({
                                 "type": "chunk", "text": text, "eou": eou,
                                 "t": round(time.time() - t_start, 3),
-                                "audio_s": round(fed / SAMPLE_RATE, 2),
+                                "audio_s": doc["audio_s"],
                             }))
-                        if STREAM_PROGRESS_S > 0 and fed / SAMPLE_RATE >= next_progress:
-                            print(f"[stream] sesión viva: {fed/SAMPLE_RATE:.0f}s de audio "
+                        if STREAM_PROGRESS_S > 0 and session.audio_s >= next_progress:
+                            print(f"[stream] sesión viva: {session.audio_s:.0f}s de audio "
                                   f"en {time.time()-t_start:.0f}s de reloj "
-                                  f"({rollovers} rollovers)", flush=True)
-                            while next_progress <= fed / SAMPLE_RATE:
+                                  f"({session.rollovers} rollovers)", flush=True)
+                            while next_progress <= session.audio_s:
                                 next_progress += STREAM_PROGRESS_S
-                        # Rollover: corta la sesión nativa y abre otra. Espera a un
-                        # <EOU> para no partir una palabra; al doble del tope corta
-                        # igualmente (un dictado sin pausas no debe librarse).
-                        sess_s = sess_fed / SAMPLE_RATE
-                        if STREAM_MAX_SESSION_S > 0 and sess_s >= STREAM_MAX_SESSION_S \
-                                and (eou or sess_s >= 2 * STREAM_MAX_SESSION_S):
-                            tail = _TAG.sub(" ", stream_model.finalize(stream).get("text", ""))
-                            stream_model.free(stream)
-                            stream = stream_model.begin(lang)
-                            sess_fed = 0
-                            rollovers += 1
-                            if tail.strip():
-                                ws.send(json.dumps({
-                                    "type": "chunk", "text": tail, "eou": False,
-                                    "t": round(time.time() - t_start, 3),
-                                    "audio_s": round(fed / SAMPLE_RATE, 2),
-                                }))
-                            print(f"[stream] rollover #{rollovers} tras {sess_s:.0f}s "
-                                  f"de sesión ({fed/SAMPLE_RATE:.0f}s de conexión)", flush=True)
                     elif msg == "EOS":
-                        doc = stream_model.finalize(stream)
+                        doc = session.finalize()
                         ws.send(json.dumps({"type": "final", "text": _TAG.sub(" ", doc.get("text", ""))}))
                         reason = "EOS"
                         break
@@ -357,9 +398,9 @@ try:
                     reason = "conexión perdida"
                     break
         finally:
-            stream_model.free(stream)
-            print(f"[stream] conexión cerrada ({fed/SAMPLE_RATE:.1f}s de audio en "
-                  f"{time.time()-t_start:.0f}s de reloj; {rollovers} rollovers; {reason})",
+            session.close()
+            print(f"[stream] conexión cerrada ({session.audio_s:.1f}s de audio en "
+                  f"{time.time()-t_start:.0f}s de reloj; {session.rollovers} rollovers; {reason})",
                   flush=True)
 
 except ImportError:

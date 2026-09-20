@@ -13,24 +13,33 @@ Imprime una tabla ms/chunk por tramo y, con --golden FICHERO, vuelca el
 transcript completo para comparar byte a byte entre dos builds.
 """
 import argparse
+import array
 import ctypes
-import os
-import struct
 import sys
 import time
 import wave
 
 
 def load_wav_16k_mono(path):
+    """Devuelve el clip como array('f'), no como lista de Python.
+
+    Son 4 bytes por muestra en vez de un objeto float por muestra. Importa
+    porque este script informa del RSS: con listas, diez minutos de audio
+    añaden cientos de MB de overhead propio, justo encima del crecimiento de
+    memoria que el script busca. Solo stdlib, para que corra tal cual en el
+    host y dentro del contenedor.
+    """
     with wave.open(path, "rb") as w:
         if w.getframerate() != 16000 or w.getnchannels() != 1 or w.getsampwidth() != 2:
             raise SystemExit(
                 f"{path}: se espera WAV PCM16 mono 16 kHz, no "
                 f"{w.getframerate()} Hz / {w.getnchannels()} ch / {w.getsampwidth()*8} bit")
         raw = w.readframes(w.getnframes())
-    n = len(raw) // 2
-    ints = struct.unpack(f"<{n}h", raw)
-    return [v / 32768.0 for v in ints]
+    ints = array.array("h")
+    ints.frombytes(raw)
+    if sys.byteorder == "big":
+        ints.byteswap()
+    return array.array("f", [v / 32768.0 for v in ints])
 
 
 def bind(lib):
@@ -90,11 +99,13 @@ def main():
         raise SystemExit("clip vacio")
     # Sesion continua: el clip repetido con 0,6 s de silencio entre pasadas,
     # para que salte un <EOU> entre enunciados (como en produccion).
-    gap = [0.0] * int(0.6 * 16000)
-    unit = clip + gap
+    unit = clip + array.array("f", bytes(4 * int(0.6 * 16000)))
     total_samples = int(args.minutes * 60 * 16000)
     reps = max(1, -(-total_samples // len(unit)))
-    pcm = (unit * reps)[:total_samples]
+    pcm = array.array("f")
+    for _ in range(reps):
+        pcm.extend(unit)
+    del pcm[total_samples:]
 
     lib = ctypes.CDLL(args.lib)
     bind(lib)
@@ -106,7 +117,6 @@ def main():
         raise SystemExit(f"stream_begin fallo: {lib.parakeet_capi_last_error(ctx)}")
 
     chunk = int(16000 * args.chunk_ms / 1000)
-    buf = (ctypes.c_float * chunk)()
     eou = ctypes.c_int(0)
     text = []
 
@@ -117,8 +127,10 @@ def main():
     next_report = args.report_every
     t_wall0 = time.perf_counter()
 
+    CBuf = ctypes.c_float * chunk
     for off in range(0, len(pcm) - chunk + 1, chunk):
-        buf[:] = pcm[off:off + chunk]
+        # Vista sobre el buffer del array, no una copia: el C-API lee de ahi.
+        buf = CBuf.from_buffer(pcm, off * 4)
         t0 = time.perf_counter()
         ptr = lib.parakeet_capi_stream_feed(st, buf, chunk, ctypes.byref(eou))
         window_time += time.perf_counter() - t0
