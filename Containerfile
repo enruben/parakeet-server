@@ -34,6 +34,23 @@ RUN git clone https://github.com/mudler/parakeet.cpp . \
     && git checkout "${PARAKEET_CPP_COMMIT}" \
     && git submodule update --init --recursive
 
+# Puente local hasta que los arreglos de streaming entren upstream (PR #39 sigue
+# abierto). El parche trae tres cosas, todas con salida byte-identica:
+#
+#  1. StreamingSession incremental (src/streaming.cpp): rehacia el transcript
+#     (detokenize) y el agrupado de palabras (group_words) sobre TODA la sesion
+#     en cada chunk, y nunca podaba esos buffers -> O(N^2) de CPU y RSS subiendo.
+#  2. Limite de palabra correcto en regroup_words (src/transcription.*): el
+#     cursor usaba "la pieza empieza por U+2581", y una pieza de puntuacion como
+#     "'" cumple eso sin abrir palabra -> se perdia una palabra en drain_words().
+#  3. Ventana deslizante del buffer mel (src/parakeet_capi.cpp): cada chunk
+#     reservaba y recopiaba el buffer mel entero, que ademas nunca se podaba
+#     (~184 MB/h) -> el mismo O(N^2), ahora en el C-API. Ver PLAN-mel-buffer-oN2.md.
+#
+# Quitalo y sube PARAKEET_CPP_COMMIT cuando esten en mudler/parakeet.cpp.
+COPY parakeet-streaming-oN2-fix.patch /tmp/parakeet-streaming-oN2-fix.patch
+RUN git apply --verbose /tmp/parakeet-streaming-oN2-fix.patch
+
 # PARAKEET_SHARED=ON -> libparakeet.so (la API C que carga server.py por ctypes).
 # GGML_NATIVE=OFF    -> binario portable (sin ISA específica del host de build).
 # PARAKEET_GGML_VULKAN=ON -> backend Vulkan para la iGPU.

@@ -1,0 +1,446 @@
+diff --git a/src/parakeet_capi.cpp b/src/parakeet_capi.cpp
+index 77e163a..3173274 100644
+--- a/src/parakeet_capi.cpp
++++ b/src/parakeet_capi.cpp
+@@ -51,9 +51,11 @@ struct parakeet_ctx {
+ //
+ // The streaming model uses normalize="NA" (frame-local mel, no whole-utterance
+ // stats), so the incremental mel is bit-identical to MelFrontend::compute on the
+-// full clip (see tests/test_streaming_mel.cpp); only the accumulated mel frames
+-// (NOT the raw PCM) are retained, and StreamingMel itself keeps only ~n_fft
+-// recent samples.
++// full clip (see tests/test_streaming_mel.cpp); no raw PCM is retained,
++// StreamingMel itself keeps only ~n_fft recent samples, and the mel buffer is a
++// bounded sliding window over the frames the chunk schedule can still read (see
++// append_mel_frames) -- so memory and per-chunk cost do NOT grow with session
++// length.
+ //
+ // `finalize` appends StreamingMel's end zero-pad tail frames, then flushes the
+ // streaming decoder tail: it decodes the final (partial) chunk with
+@@ -62,8 +64,16 @@ struct parakeet_ctx {
+ struct parakeet_stream {
+     parakeet_ctx* ctx = nullptr;             // borrowed (must outlive the stream)
+     std::unique_ptr<pk::StreamingMel> mel;   // incremental log-mel front end
+-    std::vector<float> mel_buf;              // accumulated mel [n_mels, mel_T] feat-major
++    // Accumulated mel as a feat-major SLIDING WINDOW over the frames the chunk
++    // schedule can still read. Row m occupies [m*mel_cap, (m+1)*mel_cap), and
++    // absolute mel frame t sits at column (t - mel_base); the live range is
++    // [mel_base, mel_T). Keeping the row stride FIXED (mel_cap, not the current
++    // frame count) is what lets an append be a memcpy per row instead of a
++    // rebuild of the whole buffer -- see append_mel_frames.
++    std::vector<float> mel_buf;
+     int n_mels = 0;
++    int mel_cap = 0;                         // frames reserved per row
++    int mel_base = 0;                        // absolute frame index of column 0
+     int mel_T = 0;                           // total mel frames accumulated so far
+     std::unique_ptr<pk::StreamingSession> sess;
+     int mel_buffer_idx = 0;                  // next un-fed mel frame (chunk schedule)
+@@ -71,30 +81,111 @@ struct parakeet_stream {
+     bool finalized = false;
+ };
+ 
++// Floor for the mel window capacity (frames per row). Small enough to stay
++// negligible (n_mels * 256 floats ~ 128 kB), large enough that a rebuild is
++// rare next to the ~8 mel frames an 80 ms PCM chunk produces.
++static const int kMelCapMin = 256;
++
+ namespace {
+-// Append `n_new` feat-major mel frames `[n_mels, n_new]` to the stream's
+-// accumulated feat-major mel buffer `[n_mels, mel_T]`, growing mel_T. Both are
+-// feat-major (out[m*T + t]); appending along the time axis requires a per-row
+-// rebuild since the inner stride changes when T grows.
++
++// Test-only diagnostics for the mel window (NOT part of the public C ABI; the
++// streaming regression test declares them itself). `g_mel_copy_max` is the
++// high-water mark of floats a single append_mel_frames call moved: an append
++// that only copies its own new frames keeps this proportional to one chunk, so
++// it stays bounded however long the session runs, while the old whole-buffer
++// rebuild made it grow with the session (O(N^2) total).
++size_t g_mel_copy_max = 0;
++size_t g_mel_frames_held_max = 0;
++
++// Append `n_new` feat-major mel frames `[n_mels, n_new]` to the stream's mel
++// sliding window and advance mel_T.
++//
++// Two things keep this O(1) amortized per frame instead of O(T) per chunk:
++//
++//  * FIXED row stride. mel_buf reserves mel_cap frames per row, so the new
++//    frames go in with one memcpy per row into the free tail; the existing
++//    history is not touched. The stride only changes when the window is rebuilt.
++//
++//  * PREFIX PRUNING. feed_available never reads a frame below
++//    `mel_buffer_idx - pre_encode_cache_size` (on the first chunk it starts at
++//    mel_buffer_idx itself, which is later still), and mel_buffer_idx only ever
++//    moves forward. Frames below that are dead, so the window drops them.
++//    Without pruning the buffer grows for the whole session (~184 MB/h of
++//    dictation) even though only the last few frames are ever read again.
++//
++// When the free tail runs out the window is rebuilt once: the dead prefix is
++// dropped and the capacity is grown to at least twice the live content, so at
++// least half the capacity is free afterwards and the rebuild cost is amortized
++// over the frames that fill it.
+ void append_mel_frames(parakeet_stream* s, const std::vector<float>& frames, int n_new) {
+     if (n_new <= 0) return;
+     const int n_mels = s->n_mels;
+-    const int old_T = s->mel_T;
+-    const int new_T = old_T + n_new;
+-    std::vector<float> out((size_t)n_mels * new_T);
+-    for (int m = 0; m < n_mels; ++m) {
+-        // copy existing [0, old_T)
+-        for (int t = 0; t < old_T; ++t)
+-            out[(size_t)m * new_T + t] = s->mel_buf[(size_t)m * old_T + t];
+-        // append new [old_T, new_T)
+-        for (int t = 0; t < n_new; ++t)
+-            out[(size_t)m * new_T + (old_T + t)] = frames[(size_t)m * n_new + t];
++    if (n_mels <= 0) return;
++
++    // Oldest frame any future chunk can still read (see the pruning note above).
++    const int pre_cache = s->sess ? s->sess->pre_encode_cache_size() : 0;
++    int keep_from = s->mel_buffer_idx - pre_cache;
++    if (keep_from < s->mel_base) keep_from = s->mel_base;
++    if (keep_from > s->mel_T)    keep_from = s->mel_T;
++
++    size_t copied = 0;
++    if (s->mel_T - s->mel_base + n_new > s->mel_cap) {
++        const int keep = s->mel_T - keep_from;   // live frames to carry over
++        const int off  = keep_from - s->mel_base;
++        int cap = s->mel_cap;
++        if (cap < kMelCapMin) cap = kMelCapMin;
++        while (cap < 2 * (keep + n_new)) cap *= 2;
++
++        if (cap == s->mel_cap) {
++            // The dead prefix alone makes room: slide each row down in place.
++            if (off > 0 && keep > 0)
++                for (int m = 0; m < n_mels; ++m)
++                    std::memmove(&s->mel_buf[(size_t)m * cap],
++                                 &s->mel_buf[(size_t)m * cap + off],
++                                 (size_t)keep * sizeof(float));
++        } else {
++            std::vector<float> out((size_t)n_mels * cap);
++            if (keep > 0)
++                for (int m = 0; m < n_mels; ++m)
++                    std::memcpy(&out[(size_t)m * cap],
++                                &s->mel_buf[(size_t)m * s->mel_cap + off],
++                                (size_t)keep * sizeof(float));
++            s->mel_buf.swap(out);
++            s->mel_cap = cap;
++        }
++        s->mel_base = keep_from;
++        copied += (size_t)n_mels * (size_t)(keep > 0 ? keep : 0);
+     }
+-    s->mel_buf.swap(out);
+-    s->mel_T = new_T;
++
++    const int dst = s->mel_T - s->mel_base;      // first free column
++    for (int m = 0; m < n_mels; ++m)
++        std::memcpy(&s->mel_buf[(size_t)m * s->mel_cap + dst],
++                    &frames[(size_t)m * n_new],
++                    (size_t)n_new * sizeof(float));
++    copied += (size_t)n_mels * (size_t)n_new;
++    s->mel_T += n_new;
++
++    if (copied > g_mel_copy_max) g_mel_copy_max = copied;
++    const size_t held = (size_t)(s->mel_T - s->mel_base);
++    if (held > g_mel_frames_held_max) g_mel_frames_held_max = held;
+ }
+ } // namespace
+ 
++// Test-only diagnostics (see g_mel_copy_max). Deliberately absent from
++// parakeet_capi.h: they are a regression-test seam, not part of the ABI. The
++// counters are plain process-wide globals, so they are only meaningful in a
++// single-threaded test driving one stream at a time.
++extern "C" void parakeet_capi_test_mel_reset_stats(void) {
++    g_mel_copy_max = 0;
++    g_mel_frames_held_max = 0;
++}
++extern "C" unsigned long long parakeet_capi_test_mel_max_copy(void) {
++    return (unsigned long long)g_mel_copy_max;
++}
++extern "C" unsigned long long parakeet_capi_test_mel_max_frames_held(void) {
++    return (unsigned long long)g_mel_frames_held_max;
++}
++
+ namespace {
+ 
+ // Map the C decoder int to pk::Decoder. Unknown values fall back to default.
+@@ -454,7 +545,12 @@ std::string feed_available(parakeet_stream* s, bool flush, int& eou_flag,
+     const int n_mels = s->n_mels;
+     const int T = s->mel_T;
+     if (T <= 0) return std::string();
+-    const std::vector<float>& mel = s->mel_buf;  // [n_mels, T] feat-major
++    // The mel sliding window: row stride mel_cap, absolute frame t at column
++    // (t - mel_base). append_mel_frames guarantees every frame this schedule
++    // still reads (>= mel_buffer_idx - pre_cache) is inside [mel_base, mel_T).
++    const std::vector<float>& mel = s->mel_buf;
++    const int stride = s->mel_cap;
++    const int base   = s->mel_base;
+ 
+     const int chunk0     = sess.chunk_size_first();
+     const int chunk_main = sess.chunk_size();
+@@ -464,8 +560,9 @@ std::string feed_available(parakeet_stream* s, bool flush, int& eou_flag,
+         const int len = hi - lo;
+         std::vector<float> w((size_t)n_mels * len);
+         for (int m = 0; m < n_mels; ++m)
+-            for (int t = 0; t < len; ++t)
+-                w[(size_t)m * len + t] = mel[(size_t)m * T + (lo + t)];
++            std::memcpy(&w[(size_t)m * len],
++                        &mel[(size_t)m * stride + (lo - base)],
++                        (size_t)len * sizeof(float));
+         return w;
+     };
+ 
+diff --git a/src/streaming.cpp b/src/streaming.cpp
+index 6f07c65..0e689b3 100644
+--- a/src/streaming.cpp
++++ b/src/streaming.cpp
+@@ -6,6 +6,37 @@
+ 
+ namespace pk {
+ 
++// Detokenize ids[from, to) into a text fragment WITHOUT detokenize()'s global
++// single-leading-space strip, so the fragment can be APPENDED to an existing
++// transcript. Mirrors detokenize() step 1+2 exactly (piece concat, ▁->space).
++// detokenize is prefix-stable (concat + per-byte ▁->space, and the leading-space
++// strip only ever touches byte 0 of the whole string), so appending the fragment
++// for the newly emitted tokens yields a transcript byte-identical to
++// detokenize(all non-special tokens) — without rebuilding it every chunk.
++static std::string detok_fragment(const std::vector<std::string>& pieces,
++                                  const std::vector<int32_t>& ids,
++                                  size_t from, size_t to) {
++    std::string cat;
++    for (size_t i = from; i < to; ++i) {
++        int32_t id = ids[i];
++        if (id >= 0 && (size_t)id < pieces.size()) cat += pieces[(size_t)id];
++    }
++    std::string out;
++    out.reserve(cat.size());
++    for (size_t i = 0; i < cat.size();) {
++        if (i + 3 <= cat.size() &&
++            (unsigned char)cat[i]   == 0xE2 &&
++            (unsigned char)cat[i+1] == 0x96 &&
++            (unsigned char)cat[i+2] == 0x81) {
++            out += ' ';
++            i += 3;
++        } else {
++            out += cat[i++];
++        }
++    }
++    return out;
++}
++
+ StreamingSession::StreamingSession(const ModelLoader& ml, const std::string& target_lang)
+     : ml_(ml), enc_(ml), pred_(ml), joint_(ml), prompt_(ml) {
+     const ParakeetConfig& cfg = ml.config();
+@@ -61,13 +92,15 @@ void StreamingSession::reset() {
+     events_.clear();
+     word_tokens_.clear();
+     words_.clear();
++    final_words_.clear();
++    wt_cursor_ = 0;
+     words_finalized_ = 0;
+     words_taken_ = 0;
+ }
+ 
+ void StreamingSession::process_emitted(const std::vector<int32_t>& emitted) {
+     last_chunk_had_eou_ = false;
+-    bool text_changed = false;
++    const size_t ns_before = non_special_.size();
+     for (int32_t tok : emitted) {
+         if (tok == eou_id_ || tok == eob_id_) {
+             // EOU/EOB: surface as an event, do NOT add to the text.
+@@ -83,16 +116,23 @@ void StreamingSession::process_emitted(const std::vector<int32_t>& emitted) {
+             last_chunk_had_eou_ = true;
+         } else {
+             non_special_.push_back(tok);
+-            text_changed = true;
+         }
+     }
+-    if (text_changed) {
+-        text_ = detokenize(ml_.config().tokenizer_pieces, non_special_);
++    // Append ONLY the newly emitted tokens' text to the running transcript
++    // (detokenize is prefix-stable), instead of re-detokenizing the whole session
++    // history every chunk.
++    if (non_special_.size() > ns_before) {
++        std::string delta = detok_fragment(ml_.config().tokenizer_pieces,
++                                            non_special_, ns_before, non_special_.size());
++        if (ns_before == 0 && !delta.empty() && delta[0] == ' ') delta.erase(0, 1);
++        text_ += delta;
++        reprocess_this_chunk_ += (non_special_.size() - ns_before);
+     }
+ }
+ 
+ std::vector<int32_t> StreamingSession::feed_mel_chunk(const std::vector<float>& mel_chunk,
+                                                       int n_frames, bool is_last) {
++    reprocess_this_chunk_ = 0;
+     // 1. Encoder step: the chunk's valid encoder frames, row-major [valid, d_model]
+     //    (d_model fastest) — exactly the orientation rnnt_decode_frames expects.
+     int n_valid = 0;
+@@ -180,6 +220,8 @@ std::vector<int32_t> StreamingSession::feed_mel_chunk(const std::vector<float>&
+         state_.last_token = -1;     // SOS sentinel (nothing emitted yet)
+         state_.have_token = false;
+     }
++    if (reprocess_this_chunk_ > max_chunk_reprocess_)
++        max_chunk_reprocess_ = reprocess_this_chunk_;
+     return emitted;
+ }
+ 
+@@ -201,17 +243,45 @@ std::string StreamingSession::finalize() {
+ }
+ 
+ void StreamingSession::regroup_words(bool flush_all) {
+-    // Re-run the validated offline grouping over the whole accumulated
+-    // non-special token sequence (it does the punctuation lookahead / refinement
+-    // exactly like the offline transcribe_with_timestamps path). The last word is
+-    // still "open" (its text/end can change when more tokens arrive), so only
+-    // words BEFORE it are considered final mid-stream; flush_all makes every word
+-    // final at end-of-stream.
+-    words_ = group_words(word_tokens_, ml_.config().tokenizer_pieces, frame_sec_f_);
+-    if (words_.empty()) {
+-        words_finalized_ = 0;
++    // Re-group ONLY the still-open tail [wt_cursor_, end) instead of the whole
++    // session every chunk. Tokens before wt_cursor_ are already grouped into
++    // final_words_ and can never change: group_words splits at `▁` word-starts
++    // and its only cross-token effects (the one-token forward lookahead and the
++    // backward punctuation attach) never cross a `▁`-word-start boundary — a
++    // word-start is never punctuation, and the tail's first token opens a word so
++    // no later punct attaches backwards past it. Hence
++    //   group_words([0,cursor)) ++ group_words([cursor,end)) == group_words([0,end))
++    // and final_words_ ++ tail == the full grouping, byte-for-byte. The last tail
++    // word stays "open" mid-stream (its text/end can still change); flush_all
++    // makes every word final at end-of-stream.
++    const auto& pieces = ml_.config().tokenizer_pieces;
++    std::vector<TokenInfo> tail(word_tokens_.begin() + (std::ptrdiff_t)wt_cursor_,
++                                word_tokens_.end());
++    std::vector<Word> tail_words = group_words(tail, pieces, frame_sec_f_);
++    reprocess_this_chunk_ += tail.size();
++
++    if (flush_all) {
++        for (const Word& w : tail_words) final_words_.push_back(w);
++        wt_cursor_ = word_tokens_.size();
++        words_ = final_words_;
++        words_finalized_ = words_.size();
+     } else {
+-        words_finalized_ = flush_all ? words_.size() : (words_.size() - 1);
++        // Move all tail words but the last into final_words_ and advance the
++        // cursor to the start of the open (trailing) word. The boundary MUST use
++        // group_words' own word-start rule (open_word_start), not "piece starts
++        // with `▁`": a `▁`-prefixed punctuation piece like `▁'` starts with `▁`
++        // yet does not open a word, so scanning for `▁` alone would land the
++        // cursor past the real word start and drop that word from every future
++        // tail (and thus from drain_words()/--timestamps/--json).
++        if (tail_words.size() > 1) {
++            size_t open_rel = open_word_start(tail, pieces);
++            for (size_t i = 0; i + 1 < tail_words.size(); ++i)
++                final_words_.push_back(tail_words[i]);
++            wt_cursor_ += open_rel;
++        }
++        words_ = final_words_;
++        if (!tail_words.empty()) words_.push_back(tail_words.back());
++        words_finalized_ = words_.empty() ? 0 : words_.size() - 1;
+     }
+     // Never "un-finalize" a word we've already handed out.
+     if (words_finalized_ < words_taken_) words_finalized_ = words_taken_;
+diff --git a/src/streaming.hpp b/src/streaming.hpp
+index 1480519..828cfcc 100644
+--- a/src/streaming.hpp
++++ b/src/streaming.hpp
+@@ -106,6 +106,17 @@ public:
+     // True iff the most recent feed_mel_chunk emitted an <EOU>/<EOB> event.
+     bool last_chunk_had_eou() const { return last_chunk_had_eou_; }
+ 
++    // Diagnostics: high-water mark of how many already-emitted tokens were
++    // REPROCESSED in a single feed_mel_chunk — the count handed to detokenize()
++    // plus the count handed to group_words() that chunk. Incremental decoding
++    // keeps this proportional to one chunk's new tokens (and the open word), so
++    // it stays bounded regardless of session length; rebuilding the running text
++    // / word grouping from the whole history each chunk makes it grow with the
++    // session (O(N^2) total). The streaming regression test asserts it stays
++    // bounded. reset_instrumentation() clears the high-water mark.
++    size_t max_chunk_reprocess() const { return max_chunk_reprocess_; }
++    void reset_instrumentation() { max_chunk_reprocess_ = 0; reprocess_this_chunk_ = 0; }
++
+     // Move out all EOU/EOB events collected so far (drains the queue).
+     std::vector<EouEvent> drain_events();
+ 
+@@ -159,6 +170,11 @@ private:
+     bool last_chunk_had_eou_ = false;
+     std::vector<EouEvent> events_;
+ 
++    // Instrumentation (see max_chunk_reprocess()): tokens reprocessed in the
++    // current feed_mel_chunk, and the high-water mark across all chunks.
++    size_t reprocess_this_chunk_ = 0;
++    size_t max_chunk_reprocess_ = 0;
++
+     // Per-word timestamp accumulation. `word_tokens_` holds the per-token
+     // TokenInfo (absolute frame, conf, span) for the NON-SPECIAL tokens emitted
+     // so far, in emission order — the same input pk::group_words consumes
+@@ -169,6 +185,8 @@ private:
+     // been handed out by drain_words(). finalize() flushes the trailing word.
+     std::vector<TokenInfo> word_tokens_;
+     std::vector<Word> words_;       // last regrouping of word_tokens_
++    std::vector<Word> final_words_; // words already finalized (never regrouped again)
++    size_t wt_cursor_ = 0;          // word_tokens_ index where the open word begins
+     size_t words_finalized_ = 0;    // # of words_ that are final (safe to emit)
+     size_t words_taken_ = 0;        // # of words already returned by drain_words()
+     float frame_sec_f_ = 0.0f;      // frame_sec as float (group_words uses float)
+diff --git a/src/transcription.cpp b/src/transcription.cpp
+index c8623b5..0a5024d 100644
+--- a/src/transcription.cpp
++++ b/src/transcription.cpp
+@@ -238,4 +238,28 @@ std::vector<Word> group_words(const std::vector<TokenInfo>& tokens,
+     return words;
+ }
+ 
++size_t open_word_start(const std::vector<TokenInfo>& tokens,
++                       const std::vector<std::string>& pieces) {
++    // Same word-start rule group_words applies to select a word's first token:
++    //   (piece != decoded_text)  -> a `▁`-prefixed sub-word, i.e. word_start_cond
++    //   && decoded_text is not punctuation   -> group_words' !curr_punct guard
++    //   && decoded_text != the space delimiter -> group_words' `ct != DELIM`
++    // A `▁`-prefixed punctuation piece like `▁'` (piece != text, but text is
++    // punctuation) is therefore NOT a boundary — matching group_words, which
++    // attaches it to the preceding word instead of starting a new one.
++    const std::set<std::string> punct = extract_punctuation(pieces);
++    const std::string DELIM = " ";
++    auto is_punct = [&](const std::string& s) {
++        return !s.empty() && s != DELIM && punct.count(s) > 0;
++    };
++    for (size_t i = tokens.size(); i-- > 0;) {
++        int id = tokens[i].id;
++        if (id < 0 || (size_t)id >= pieces.size()) continue;
++        const std::string& piece = pieces[(size_t)id];
++        const std::string text = piece_to_text(piece);
++        if (piece != text && text != DELIM && !is_punct(text)) return i;
++    }
++    return 0;
++}
++
+ } // namespace pk
+diff --git a/src/transcription.hpp b/src/transcription.hpp
+index 59d71ad..a312fa1 100644
+--- a/src/transcription.hpp
++++ b/src/transcription.hpp
+@@ -56,4 +56,23 @@ std::vector<Word> group_words(const std::vector<TokenInfo>& tokens,
+                               const std::vector<std::string>& pieces,
+                               float frame_sec);
+ 
++// Relative index (into `tokens`) of the first token of the LAST word group_words
++// would emit from `tokens` — i.e. where the still-open (trailing) word begins.
++// Uses group_words' exact word-start rule: a token opens a word iff its raw piece
++// differs from its decoded text (a `▁`-prefixed sub-word) AND that decoded text
++// is not a punctuation mark. Returns 0 if no token qualifies (all
++// continuation/punctuation).
++//
++// StreamingSession uses this to split its accumulated word tokens into an
++// already-finalized prefix and the still-open tail without re-grouping the whole
++// session each chunk. Because group_words never merges across a word-start
++// boundary, group_words(tokens[0,idx)) ++ group_words(tokens[idx,end)) ==
++// group_words(tokens) with the second part being exactly the one open word — the
++// invariant the incremental grouping relies on. Matching group_words' rule here
++// (not just "piece starts with `▁`") is required: a `▁`-prefixed punctuation
++// piece such as `▁'` (space + opening quote) starts with `▁` yet does NOT open a
++// word, so treating it as a boundary would drop the real preceding word.
++size_t open_word_start(const std::vector<TokenInfo>& tokens,
++                       const std::vector<std::string>& pieces);
++
+ } // namespace pk

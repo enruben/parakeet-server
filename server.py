@@ -34,6 +34,22 @@ STREAM_GGUF = os.environ.get("PARAKEET_STREAM_GGUF", "")
 NUM_THREADS = int(os.environ.get("PARAKEET_THREADS", "8"))
 LANG = os.environ.get("PARAKEET_LANG", "es")
 SAMPLE_RATE = 16000
+# Cierra una sesión de streaming si el cliente no envía nada en este tiempo.
+# Evita que una conexión abandonada (cliente colgado / pipe medio muerto) deje un
+# handler vivo consumiendo CPU indefinidamente. 0 lo desactiva.
+STREAM_IDLE_TIMEOUT = float(os.environ.get("PARAKEET_STREAM_IDLE_TIMEOUT", "60"))
+# Tope duro de audio por sesión nativa de streaming. Al superarlo el servidor
+# finaliza la sesión y abre otra SIN cortar el dictado (rollover): el WebSocket
+# sigue abierto y el cliente no se entera. Así ningún buffer acumulado río
+# arriba (parakeet.cpp) puede crecer sin límite aunque reaparezca un O(N^2);
+# es la red de seguridad de POSTMORTEM-streaming-oN2.md y PLAN-mel-buffer-oN2.md,
+# donde una sola sesión eterna clavó un core y varios GB de RSS. El corte espera
+# a un <EOU> para no partir una palabra; si no llega ninguno, fuerza al doble
+# del tope. 0 desactiva el rollover.
+STREAM_MAX_SESSION_S = float(os.environ.get("PARAKEET_STREAM_MAX_SESSION_S", "900"))
+# Cada cuántos segundos de audio se registra el progreso de una sesión viva. Sin
+# esto una sesión que se va de madre solo se ve al cerrarse, o sea nunca.
+STREAM_PROGRESS_S = float(os.environ.get("PARAKEET_STREAM_PROGRESS_S", "300"))
 
 # ggml no es seguro para cómputo concurrente sobre el mismo backend: serializamos
 # toda inferencia (batch + cada feed de streaming) con un lock global. Para un
@@ -236,6 +252,14 @@ def health():
 try:
     from flask_sock import Sock
 
+    # simple-websocket señala el cierre del peer con ConnectionClosed (no es
+    # ConnectionError); lo tratamos como cierre normal. Tupla vacía si no existe.
+    try:
+        from simple_websocket import ConnectionClosed as _WSClosed
+        _WS_CLOSED = (ConnectionError, OSError, _WSClosed)
+    except Exception:
+        _WS_CLOSED = (ConnectionError, OSError)
+
     sock = Sock(app)
 
     @sock.route("/v1/audio/stream")
@@ -263,30 +287,80 @@ try:
         stream = stream_model.begin(lang)
         print(f"[stream] conexión nueva (lang={lang})", flush=True)
         t_start = time.time()
-        fed = 0
+        fed = 0           # muestras de toda la conexión
+        sess_fed = 0      # muestras de la sesión nativa en curso (se reinicia al rollover)
+        rollovers = 0
+        next_progress = STREAM_PROGRESS_S
+        # ws.receive(timeout=...) devuelve None tanto al cerrar el cliente como al
+        # agotarse el timeout: en ambos casos cerramos la sesión (un cliente vivo
+        # que dicta envía frames de forma continua, así que un silencio largo
+        # significa que se fue o se colgó). timeout=None => bloqueante (sin idle).
+        recv_timeout = STREAM_IDLE_TIMEOUT if STREAM_IDLE_TIMEOUT > 0 else None
+        reason = "cliente cerró"
         try:
             while True:
-                msg = ws.receive()
-                if msg is None:
+                try:
+                    msg = ws.receive(timeout=recv_timeout)
+                except _WS_CLOSED:
+                    reason = "conexión perdida"
                     break
-                if isinstance(msg, (bytes, bytearray)):
-                    arr = np.frombuffer(msg, dtype=np.float32)
-                    fed += len(arr)
-                    doc = stream_model.feed(stream, arr)
-                    text = _TAG.sub(" ", doc.get("text", ""))
-                    eou = bool(doc.get("eou", 0)) or bool(_TAG.search(doc.get("text", "")))
-                    if text or eou:
-                        ws.send(json.dumps({
-                            "type": "chunk", "text": text, "eou": eou,
-                            "t": round(time.time() - t_start, 3),
-                            "audio_s": round(fed / SAMPLE_RATE, 2),
-                        }))
-                elif msg == "EOS":
-                    doc = stream_model.finalize(stream)
-                    ws.send(json.dumps({"type": "final", "text": _TAG.sub(" ", doc.get("text", ""))}))
+                if msg is None:
+                    reason = "cliente cerró" if recv_timeout is None else f"inactividad >{STREAM_IDLE_TIMEOUT:g}s"
+                    break
+                try:
+                    if isinstance(msg, (bytes, bytearray)):
+                        arr = np.frombuffer(msg, dtype=np.float32)
+                        fed += len(arr)
+                        sess_fed += len(arr)
+                        doc = stream_model.feed(stream, arr)
+                        text = _TAG.sub(" ", doc.get("text", ""))
+                        eou = bool(doc.get("eou", 0)) or bool(_TAG.search(doc.get("text", "")))
+                        if text or eou:
+                            ws.send(json.dumps({
+                                "type": "chunk", "text": text, "eou": eou,
+                                "t": round(time.time() - t_start, 3),
+                                "audio_s": round(fed / SAMPLE_RATE, 2),
+                            }))
+                        if STREAM_PROGRESS_S > 0 and fed / SAMPLE_RATE >= next_progress:
+                            print(f"[stream] sesión viva: {fed/SAMPLE_RATE:.0f}s de audio "
+                                  f"en {time.time()-t_start:.0f}s de reloj "
+                                  f"({rollovers} rollovers)", flush=True)
+                            while next_progress <= fed / SAMPLE_RATE:
+                                next_progress += STREAM_PROGRESS_S
+                        # Rollover: corta la sesión nativa y abre otra. Espera a un
+                        # <EOU> para no partir una palabra; al doble del tope corta
+                        # igualmente (un dictado sin pausas no debe librarse).
+                        sess_s = sess_fed / SAMPLE_RATE
+                        if STREAM_MAX_SESSION_S > 0 and sess_s >= STREAM_MAX_SESSION_S \
+                                and (eou or sess_s >= 2 * STREAM_MAX_SESSION_S):
+                            tail = _TAG.sub(" ", stream_model.finalize(stream).get("text", ""))
+                            stream_model.free(stream)
+                            stream = stream_model.begin(lang)
+                            sess_fed = 0
+                            rollovers += 1
+                            if tail.strip():
+                                ws.send(json.dumps({
+                                    "type": "chunk", "text": tail, "eou": False,
+                                    "t": round(time.time() - t_start, 3),
+                                    "audio_s": round(fed / SAMPLE_RATE, 2),
+                                }))
+                            print(f"[stream] rollover #{rollovers} tras {sess_s:.0f}s "
+                                  f"de sesión ({fed/SAMPLE_RATE:.0f}s de conexión)", flush=True)
+                    elif msg == "EOS":
+                        doc = stream_model.finalize(stream)
+                        ws.send(json.dumps({"type": "final", "text": _TAG.sub(" ", doc.get("text", ""))}))
+                        reason = "EOS"
+                        break
+                    # Cualquier otro mensaje se ignora (sin busy-loop: el receive
+                    # de arriba bloquea hasta el siguiente frame o el timeout).
+                except _WS_CLOSED:
+                    reason = "conexión perdida"
+                    break
         finally:
             stream_model.free(stream)
-            print(f"[stream] conexión cerrada ({fed/SAMPLE_RATE:.1f}s de audio)", flush=True)
+            print(f"[stream] conexión cerrada ({fed/SAMPLE_RATE:.1f}s de audio en "
+                  f"{time.time()-t_start:.0f}s de reloj; {rollovers} rollovers; {reason})",
+                  flush=True)
 
 except ImportError:
     print("flask-sock no instalado: WS /v1/audio/stream no disponible.", flush=True)
