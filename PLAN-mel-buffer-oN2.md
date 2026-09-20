@@ -278,14 +278,48 @@ entero).
 - Despliegue: imagen reconstruida con el parche puente regenerado; servicio
   recreado; `/health` responde `healthy` con `streaming: true`.
 
+### Contribución upstream
+
+El PR [#39](https://github.com/mudler/parakeet.cpp/pull/39) seguía **abierto y
+en conflicto** con `master`. El único comentario es del bot de mantenimiento
+(14-ago): pide rebasar y, sobre la cabeza nueva, correr una regresión larga de
+streaming que pruebe paridad de salida sin el camino O(N²).
+
+Hecho en la rama local `fix-streaming-on2-rebased` (4 commits, +841/−39):
+
+| commit | qué |
+|---|---|
+| `cf0cf03` | el arreglo de junio, rebasado |
+| `d707929` | límite de palabra en `regroup_words` |
+| `cd8eb25` | ventana deslizante del buffer mel |
+| `0a040ae` | job de CI `streaming-longrun` |
+
+El rebase sobre `origin/master` (18 commits nuevos desde `b8012f1`) solo dio
+conflictos triviales en `tests/CMakeLists.txt`. `append_mel_frames` seguía
+intacto en upstream.
+
+**Por qué pedían la regresión:** los dos tests acotados llevan `LABEL "model"` y
+el CI corre `ctest -LE model`, así que **no se ejecutaban en ningún sitio**. El
+job nuevo convierte el modelo cache-aware más pequeño
+(`parakeet_realtime_eou_120m-v1`) y los corre, con el mismo patrón opt-in que
+`closed-loop`. Descarga ~480 MB e instala `nemo_toolkit`: el mantenedor puede
+preferir quitarlo.
+
+Medido sobre `origin/master` (600 s de audio, chunks de 80 ms):
+
+| audio (s) | master limpio | master + PR |
+|---|---|---|
+| 120 | 11,05 (1,00×) | 10,76 (1,00×) |
+| 600 | 17,38 (**1,57×**) | 11,07 (**1,03×**) |
+
+RSS 233 → 248 MB antes; 213 → 214 MB después. Transcript byte-idéntico (`cmp`).
+
+Falta el **force-push** a `rubdttcom/parakeet.cpp:fix-streaming-on2-reprocessing`
+(el rebase reescribe `b3773db`) y el comentario en el PR.
+
 ### Cabos que siguen abiertos
 
-- **PR #39 upstream sigue ABIERTO.** Por eso el parche puente se apila sobre
-  `b8012f1` en vez de rebasar. El arreglo del mel aún **no** se ha contribuido
-  upstream: falta abrir el PR.
 - **Baselines NeMo ausentes**, arriba.
-- Los cambios de `~/parakeet.cpp` siguen **sin commitear** en la rama
-  `fix-streaming-on2-reprocessing` (el parche puente se genera del árbol de
-  trabajo con `git diff b8012f1 -- src/`).
-- El parche puente ahora trae **tres** arreglos, no uno: el incremental de junio,
-  el límite de palabra de `regroup_words` y la ventana del mel.
+- El parche puente del contenedor trae **tres** arreglos, no uno, y se genera del
+  árbol de trabajo con `git diff b8012f1 -- src/`. Al entrar upstream, quitarlo y
+  subir `PARAKEET_CPP_COMMIT`.
