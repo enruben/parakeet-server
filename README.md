@@ -1,8 +1,14 @@
 # parakeet-server
 
+> ## 🆕 Novedades
+>
+> - **Dic 2026 — Motor de streaming TinyASR.** Alternativa a Nemotron para el dictado en vivo: escribe al momento y corrige con retroceso si cambia una palabra. En español: 4,7 % de errores frente a 10,7 %, misma latencia (~0,6 s), en CPU y con 37 MB de modelo. Se activa con `PARAKEET_STREAM_ENGINE=tinyasr` ([cómo cambiar de motor](#cambiar-de-motor-de-streaming)). Todo es configurable por variables de entorno y por conexión.
+> - **Sep 2026 —** Arreglado el streaming que se volvía lento y acaparaba CPU y RAM en sesiones largas, con watchdog de seguridad.
+> - **Jun 2026 —** Motor `parakeet-cpp` en la iGPU (~0,17 s por frase) y dictado en vivo por WebSocket con Nemotron.
+
 Servidor de transcripción de voz **100 % local** con API compatible con OpenAI
 (`POST /v1/audio/transcriptions`). Es el "motor" que usa
-[turbo-whisper](https://github.com/knowall-ai/turbo-whisper) cuando se apunta a
+[turbo-whisper](https://github.com/enruben/turbo-whisper) cuando se apunta a
 `http://localhost:8000` — turbo-whisper solo graba y teclea; la inferencia ocurre
 aquí.
 
