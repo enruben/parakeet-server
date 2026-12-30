@@ -16,7 +16,15 @@ Usa **Parakeet TDT 0.6b v3**. Dos motores **batch** seleccionables con
 - **`sherpa`**: ONNX int8 vía sherpa-onnx, en **CPU** (sin GPU). ~0.22 s/clip (RTF ~0.04).
 
 Y un modo **streaming** (dictado en vivo) opcional vía WebSocket
-(`/v1/audio/stream`, modelo cache-aware Nemotron) — ver más abajo.
+(`/v1/audio/stream`), con dos motores seleccionables con `PARAKEET_STREAM_ENGINE`:
+
+- **`parakeet`** (por defecto): Nemotron cache-aware en la iGPU. Solo emite texto
+  confirmado.
+- **`tinyasr`**: [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR)
+  (Zipformer INT4, 37 MB) en CPU. Teclea las palabras estables antes de confirmarlas
+  y corrige con retroceso. En FLEURS es: WER 4,7 % frente a 10,7 % de Nemotron, con
+  la misma latencia media (~0,6 s) y ~4 correcciones por minuto. Detalle de la PoC
+  en `~/tinyasr-poc/README.md`.
 
 ## Prerequisitos
 
@@ -68,12 +76,36 @@ python server.py                  # escucha en 127.0.0.1:8000
 |---|---|---|
 | `PARAKEET_ENGINE` | `sherpa` | Motor batch: `parakeet-cpp` (GGUF+iGPU) o `sherpa` (ONNX int8 CPU). El quadlet usa `parakeet-cpp`. |
 | `PARAKEET_GGUF` | `/models/parakeet-cpp/tdt-0.6b-v3-q8_0.gguf` | Modelo GGUF para `parakeet-cpp`. |
-| `PARAKEET_STREAM_GGUF` | *(vacío)* | Si apunta a un GGUF cache-aware (Nemotron), activa el WS `/v1/audio/stream`. Vacío = streaming off. |
+| `PARAKEET_STREAM_ENGINE` | `parakeet` | Motor del WS: `parakeet` (Nemotron, necesita `PARAKEET_STREAM_GGUF`) o `tinyasr` (CPU, `TINYASR_*`). |
+| `PARAKEET_STREAM_GGUF` | *(vacío)* | Si apunta a un GGUF cache-aware (Nemotron), activa el WS `/v1/audio/stream`. Vacío = streaming off (salvo con `tinyasr`). |
+| `PARAKEET_STREAM_IDLE_TIMEOUT` | `60` | Cierra la sesión si el cliente no envía nada en estos segundos. 0 = nunca. |
+| `PARAKEET_STREAM_MAX_SESSION_S` | `900` | Nemotron: rollover de la sesión nativa (red de seguridad del O(N²)). 0 = off. |
+| `PARAKEET_STREAM_PROGRESS_S` | `300` | Cada cuántos segundos de audio se registra el progreso de una sesión viva. |
 | `PARAKEET_MODEL_DIR` | `./models/parakeet-tdt-0.6b-v3` | Carpeta del modelo ONNX (motor `sherpa`). |
 | `PARAKEET_THREADS` | `8` | Hilos de inferencia. **Solo `sherpa`** (parakeet-cpp usa la iGPU). |
 | `PARAKEET_LANG` | `es` | Idioma para parakeet-cpp/streaming (Nemotron). |
 | `PARAKEET_HOST` | `127.0.0.1` | Interfaz (en contenedor se pone `0.0.0.0`). |
 | `PARAKEET_PORT` | `8000` | Puerto. |
+
+### TinyASR (`PARAKEET_STREAM_ENGINE=tinyasr`)
+
+| Variable | Por defecto | Query WS | Descripción |
+|---|---|---|---|
+| `TINYASR_MODEL` | `/models/tinyasr/en-es-it-pt.tzf` | — | Pack de idiomas (`.tzf` sin comprimir). |
+| `TINYASR_VAD` | `/models/tinyasr/silero_vad.onnx` | — | Silero VAD. |
+| `TINYASR_LIB` | `libtinyasr.so` | — | Librería (en la imagen, `/usr/local/lib`). |
+| `TINYASR_THREADS` | `4` | — | Hilos de CPU. Más de 4 no acelera en un Ryzen AI 9 365. |
+| `TINYASR_BEAM` | `4` | — | Beam de las pasadas full-context. 1 = greedy (algo más rápido, algo peor). |
+| `TINYASR_LOW_CPU` | `0` | — | Re-decodifica menos y en greedy a mitad de frase. Para equipos lentos. |
+| `TINYASR_PARTIALS` | `1` | `partials=0/1` | `1`: teclea palabras estables y corrige con `backspace`. `0`: solo texto confirmado (~4 s de retraso; sirve a clientes sin `backspace`). |
+| `TINYASR_HOLD` | `0.3` | `hold=` | Segundos que una palabra debe seguir igual para teclearla. Menos = antes, más correcciones. |
+| `TINYASR_PUNCT_FIX` | `12` | `punct_fix=` | Si solo cambian comas/mayúsculas, corrige solo si cuesta ≤ N retrocesos. |
+| `TINYASR_MAX_BACK` | `8` | `max_back=` | No corrige palabras más de N posiciones atrás (acota la cola de latencia). |
+| `TINYASR_CONTEXT` | *(vacío)* | `context=` | Vocabulario propio para sesgar el reconocimiento (nombres, siglas), texto libre. |
+| `TINYASR_CONTEXT_SCORE` | `1.5` | — | Peso de ese sesgo. |
+
+Build: `TINYASR_REFRESH` (build-arg, por defecto `2560` = re-decodificar cada 0,16 s;
+`5120` = 0,32 s como upstream, −6 % de CPU) → `TINYASR_REFRESH=5120 ./container.sh build`.
 
 > El motor `parakeet-cpp` requiere `libparakeet.so` + backends ggml (se compilan en la
 > imagen) y acceso a la iGPU (`/dev/dri/renderD128`, ya en el quadlet).
@@ -100,28 +132,36 @@ curl -X POST http://127.0.0.1:8000/v1/audio/transcriptions \
 
 ### `WS /v1/audio/stream` (streaming, dictado en vivo)
 
-Activo solo si `PARAKEET_STREAM_GGUF` apunta a un modelo cache-aware (Nemotron).
-El cliente envía frames **binarios** de PCM `float32` mono 16 kHz y el texto `EOS`
-para finalizar; el servidor responde JSON por chunk:
+Activo si `PARAKEET_STREAM_GGUF` apunta a un modelo cache-aware (Nemotron) o si
+`PARAKEET_STREAM_ENGINE=tinyasr`. El cliente envía frames **binarios** de PCM
+`float32` mono 16 kHz y el texto `EOS` para finalizar; el servidor responde JSON:
 
 ```
-{"type":"chunk","text":"<recién confirmado>","eou":bool,"t":<seg>}   # texto inmutable
-{"type":"final","text":"<cola final>"}                               # al recibir EOS
+{"type":"chunk","text":"<teclear>","backspace":<n>,"eou":bool,"t":<seg>,"audio_s":<seg>}
+{"type":"final","text":"<cola final>","backspace":<n>}                # al recibir EOS
+{"type":"error","msg":"<motivo>"}                                     # p.ej. un parámetro inválido
 ```
 
-El texto es **confirmado** (no se revisa) → se puede teclear según llega sin corregir.
+- **Nemotron:** el texto es confirmado y nunca trae `backspace`.
+- **TinyASR con parciales:** si trae `backspace`, borrar esos caracteres **antes**
+  de teclear `text`. Un carácter compuesto (á, ñ, ¿) cuenta como uno.
+
+Parámetros de la URL: `lang` (por defecto `PARAKEET_LANG`) y, con TinyASR, los de
+la columna "Query WS" de arriba. Ejemplo:
+`ws://127.0.0.1:8000/v1/audio/stream?lang=es&hold=0.5&context=Kubernetes,Grafana`.
 Hay clientes de prueba en `prototype/` (`mic_client.py`, `wav_feed.py`).
 
 ### `GET /health`
 
 ```bash
 curl http://127.0.0.1:8000/health
-# -> {"status":"healthy","engine":"parakeet-cpp","streaming":true}
+# -> {"status":"healthy","engine":"parakeet-cpp","streaming":true,
+#     "stream":{"engine":"tinyasr","langs":["en","es","it","pt"],"hold":0.3,...}}
 ```
 
 ## Los modelos
 
-`download-model.sh` baja los tres (ninguno se versiona en git; van en `.gitignore`):
+`download-model.sh` baja todos (ninguno se versiona en git; van en `.gitignore`):
 
 - **ONNX int8** (motor `sherpa`): Parakeet TDT 0.6b v3 de
   [k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) → `models/parakeet-tdt-0.6b-v3/`.
@@ -129,6 +169,9 @@ curl http://127.0.0.1:8000/health
   [mudler/parakeet-cpp-gguf](https://huggingface.co/mudler/parakeet-cpp-gguf) →
   `models/parakeet-cpp/tdt-0.6b-v3-q8_0.gguf`.
 - **GGUF Nemotron streaming** (WS): `models/parakeet-cpp/nemotron-3.5-asr-streaming-0.6b-q8_0.gguf`.
+- **TinyASR** (WS, motor `tinyasr`): pack `en-es-it-pt` + Silero VAD de
+  [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) →
+  `models/tinyasr/`. `TINYASR_PACK=fr-de ./download-model.sh` baja otro pack.
 
 ## Licencia
 

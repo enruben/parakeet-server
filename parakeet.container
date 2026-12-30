@@ -16,6 +16,12 @@ Volume=%h/parakeet-server/models:/models:z,ro
 Environment=PARAKEET_ENGINE=parakeet-cpp
 # Streaming cache-aware (Nemotron) en WS /v1/audio/stream. Vacío para desactivar.
 Environment=PARAKEET_STREAM_GGUF=/models/parakeet-cpp/nemotron-3.5-asr-streaming-0.6b-q8_0.gguf
+# Streaming con TinyASR (CPU) en vez de Nemotron: teclea parciales estables y
+# corrige con "backspace" (cliente turbo-whisper con soporte de backspace).
+# Ver la tabla de variables TINYASR_* en el README.
+#Environment=PARAKEET_STREAM_ENGINE=tinyasr
+#Environment=TINYASR_HOLD=0.3
+#Environment=TINYASR_CONTEXT=Kubernetes, PostgreSQL, Grafana
 # iGPU para el backend Vulkan de ggml. renderD128 es el render node (modo 0666
 # en este host, accesible por el contenedor rootless sin grupos extra).
 AddDevice=/dev/dri/renderD128

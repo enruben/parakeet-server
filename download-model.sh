@@ -58,3 +58,21 @@ else
     echo "GGUF streaming listo en $NEM"
 fi
 ls -la "$GGUF_DST"
+
+# --- TinyASR (motor de streaming alternativo, PARAKEET_STREAM_ENGINE=tinyasr) ---
+# Pack INT4 multilingüe de TelegramMessenger/TinyASR (Apache-2.0) + Silero VAD.
+# TINYASR_PACK elige otro pack (ver la carpeta models/ del repo de HF).
+TINY_DST="$DIR/models/tinyasr"
+TINY_PACK="${TINYASR_PACK:-en-es-it-pt}"
+TINY_URL="https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models"
+mkdir -p "$TINY_DST"
+for f in "$TINY_PACK.tzf" silero_vad.onnx; do
+    if [[ -f "$TINY_DST/$f" ]]; then
+        echo "TinyASR: $f ya está — nada que hacer."
+        continue
+    fi
+    echo "Descargando TinyASR $f (~35 MB)..."
+    curl -fL "$TINY_URL/$f.gz" | gunzip > "$TINY_DST/$f.part"
+    mv "$TINY_DST/$f.part" "$TINY_DST/$f"
+done
+ls -la "$TINY_DST"

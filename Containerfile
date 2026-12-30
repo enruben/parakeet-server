@@ -69,6 +69,26 @@ RUN mkdir -p /install/lib \
     && find build -name '*.so*' -exec cp -av {} /install/lib/ \;
 
 # ---------------------------------------------------------------------------
+# tinyasrbuild: libtinyasr.so (motor de streaming alternativo, CPU).
+# Elige los kernels SIMD en tiempo de ejecución: el build es portable.
+# TINYASR_REFRESH: cada cuántas muestras re-decodifica la frase abierta
+# (upstream 5120 = 0,32 s). 2560 = 0,16 s: palabras ~0,1 s antes por +6 % de CPU.
+# ---------------------------------------------------------------------------
+FROM docker.io/library/rust:1-slim-bookworm AS tinyasrbuild
+ARG TINYASR_COMMIT=c2e03f26442ab2e4b9e14c3919a85eede2f86d84
+ARG TINYASR_REFRESH=2560
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+RUN git clone https://github.com/dkaraush/tinyasr.git . && git checkout "${TINYASR_COMMIT}" \
+    && sed -i "s/^const REFRESH: i64 = 5120;/const REFRESH: i64 = ${TINYASR_REFRESH};/" src/session.rs \
+    && grep -q "^const REFRESH: i64 = ${TINYASR_REFRESH};" src/session.rs \
+    && cargo build --release --features c-api \
+    && mkdir -p /install/lib \
+    && gcc -shared -o /install/lib/libtinyasr.so -Wl,--whole-archive target/release/libtinyasr.a \
+        -Wl,--no-whole-archive -lpthread -ldl -lm
+
+# ---------------------------------------------------------------------------
 # runtime: Flask + sherpa-onnx + libparakeet.so + Vulkan (mesa).
 # ---------------------------------------------------------------------------
 FROM ubuntu:24.04 AS runtime
@@ -93,9 +113,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # libparakeet.so + backends ggml (incl. Vulkan); refresca el caché del linker.
 COPY --from=cppbuild /install/lib/ /usr/local/lib/
+COPY --from=tinyasrbuild /install/lib/ /usr/local/lib/
 RUN ldconfig
 
-COPY server.py .
+COPY server.py stable_typer.py ./
 
 # Dentro del contenedor escucha en todas las interfaces; la exposición real al
 # host se acota al arrancar con  -p 127.0.0.1:8000:8000.
@@ -109,6 +130,9 @@ ENV PARAKEET_HOST=0.0.0.0 \
     PARAKEET_MODEL_DIR=/models/parakeet-tdt-0.6b-v3 \
     PARAKEET_GGUF=/models/parakeet-cpp/tdt-0.6b-v3-q8_0.gguf \
     PARAKEET_STREAM_GGUF= \
+    PARAKEET_STREAM_ENGINE=parakeet \
+    TINYASR_MODEL=/models/tinyasr/en-es-it-pt.tzf \
+    TINYASR_VAD=/models/tinyasr/silero_vad.onnx \
     PARAKEET_LIB=libparakeet.so \
     GGML_BACKEND_PATH=/usr/local/lib
 

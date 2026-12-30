@@ -7,16 +7,29 @@
 #   ./container.sh stop      -> lo para y borra
 #   ./container.sh logs      -> sigue los logs
 #   ./container.sh up        -> build + run (lo habitual)
+#
+# Variables (todas opcionales):
+#   IMAGE, NAME, HOST_PORT      imagen, nombre y puerto en 127.0.0.1 (8000)
+#   TINYASR_REFRESH             build: re-decodificación de TinyASR en muestras (2560 = 0,16 s)
+#   PARAKEET_ENGINE             motor batch (parakeet-cpp)
+#   PARAKEET_STREAM_ENGINE      motor del WS: parakeet (Nemotron) | tinyasr
+#   PARAKEET_*, TINYASR_*       se pasan tal cual al contenedor (ver README)
+#
+# Una segunda instancia de prueba con TinyASR, sin tocar la de producción:
+#   NAME=parakeet-tinyasr HOST_PORT=8001 PARAKEET_STREAM_ENGINE=tinyasr ./container.sh run
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-IMAGE="parakeet-server:latest"
-NAME="parakeet-server"
+IMAGE="${IMAGE:-parakeet-server:latest}"
+NAME="${NAME:-parakeet-server}"
+HOST_PORT="${HOST_PORT:-8000}"
 MODEL_DIR="$DIR/models"
 
 build() {
     # --format docker: necesario para que se respete el HEALTHCHECK del Containerfile.
-    podman build --format docker -t "$IMAGE" "$DIR"
+    local args=()
+    [[ -n "${TINYASR_REFRESH:-}" ]] && args=(--build-arg "TINYASR_REFRESH=$TINYASR_REFRESH")
+    podman build --format docker "${args[@]}" -t "$IMAGE" "$DIR"
 }
 
 run() {
@@ -39,12 +52,26 @@ run() {
     # --device renderD128: iGPU para el backend Vulkan (solo lo usa parakeet-cpp).
     local gpu=()
     [[ "$engine" == "parakeet-cpp" && -e /dev/dri/renderD128 ]] && gpu=(--device /dev/dri/renderD128)
-    # Streaming opcional: si está el GGUF de Nemotron, expón WS /v1/audio/stream.
+    # Streaming opcional: Nemotron si está su GGUF, o TinyASR si se pide.
     local stream_env=()
-    local nem="$MODEL_DIR/parakeet-cpp/nemotron-3.5-asr-streaming-0.6b-q8_0.gguf"
-    [[ -f "$nem" ]] && stream_env=(-e "PARAKEET_STREAM_GGUF=/models/parakeet-cpp/nemotron-3.5-asr-streaming-0.6b-q8_0.gguf")
+    local stream_engine="${PARAKEET_STREAM_ENGINE:-parakeet}"
+    if [[ "$stream_engine" == "tinyasr" ]]; then
+        if [[ ! -f "$MODEL_DIR/tinyasr/silero_vad.onnx" ]]; then
+            echo "ERROR: faltan los modelos TinyASR en $MODEL_DIR/tinyasr (./download-model.sh)" >&2
+            exit 1
+        fi
+    else
+        local nem="$MODEL_DIR/parakeet-cpp/nemotron-3.5-asr-streaming-0.6b-q8_0.gguf"
+        [[ -f "$nem" ]] && stream_env=(-e "PARAKEET_STREAM_GGUF=/models/parakeet-cpp/nemotron-3.5-asr-streaming-0.6b-q8_0.gguf")
+    fi
+    # Resto de PARAKEET_* y TINYASR_* del entorno, tal cual (los de build no).
+    local v
+    while IFS= read -r v; do
+        case "$v" in PARAKEET_ENGINE|TINYASR_REFRESH) continue ;; esac
+        stream_env+=(-e "$v=${!v}")
+    done < <(compgen -e | grep -E '^(PARAKEET|TINYASR)_' || true)
     podman run -d --replace --name "$NAME" \
-        -p 127.0.0.1:8000:8000 \
+        -p "127.0.0.1:$HOST_PORT:8000" \
         -v "$MODEL_DIR:/models:z,ro" \
         -e "PARAKEET_ENGINE=$engine" \
         "${stream_env[@]}" \
@@ -53,7 +80,7 @@ run() {
         "$IMAGE"
     echo "Arrancado. Comprobando salud..."
     sleep 4
-    curl -fsS http://127.0.0.1:8000/health && echo " <- OK" || echo " <- aún arrancando, mira ./container.sh logs"
+    curl -fsS "http://127.0.0.1:$HOST_PORT/health" && echo " <- OK" || echo " <- aún arrancando, mira ./container.sh logs"
 }
 
 case "${1:-up}" in
