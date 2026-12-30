@@ -315,7 +315,7 @@ Medido sobre `origin/master` (600 s de audio, chunks de 80 ms):
 
 RSS 233 → 248 MB antes; 213 → 214 MB después. Transcript byte-idéntico (`cmp`).
 
-Falta el **force-push** a `rubdttcom/parakeet.cpp:fix-streaming-on2-reprocessing`
+Falta el **force-push** a `enruben/parakeet.cpp:fix-streaming-on2-reprocessing`
 (el rebase reescribe `b3773db`) y el comentario en el PR.
 
 ### Cabos que siguen abiertos
