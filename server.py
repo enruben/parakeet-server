@@ -6,6 +6,7 @@ Expone:
   - WS   /v1/audio/stream          (streaming cache-aware, opcional)
 
 Motor batch seleccionable con PARAKEET_ENGINE:
+  - "none": sin batch (no carga modelo; el endpoint responde 503).
   - "sherpa"        (por defecto): ONNX int8 vía sherpa-onnx, en CPU.
   - "parakeet-cpp": GGUF q8_0 vía libparakeet.so (parakeet.cpp/ggml), con
                     aceleración por iGPU (Vulkan). Más preciso y más rápido.
@@ -461,11 +462,16 @@ class TinyAsrStreamingSession:
 _ENGINES = {"sherpa": SherpaEngine, "parakeet-cpp": ParakeetCppEngine}
 
 print(f"Motor batch: PARAKEET_ENGINE={ENGINE}", flush=True)
-if ENGINE not in _ENGINES:
-    raise SystemExit(f"PARAKEET_ENGINE inválido: {ENGINE!r} (opciones: {', '.join(_ENGINES)})")
-_t0 = time.time()
-engine = _ENGINES[ENGINE]()
-print(f"Modelo batch cargado en {time.time() - _t0:.2f}s.", flush=True)
+# "none": sin motor batch. No carga el TDT (~1 GB) y /v1/audio/transcriptions da 503.
+if ENGINE != "none" and ENGINE not in _ENGINES:
+    raise SystemExit(f"PARAKEET_ENGINE inválido: {ENGINE!r} (opciones: none, {', '.join(_ENGINES)})")
+engine = None
+if ENGINE != "none":
+    _t0 = time.time()
+    engine = _ENGINES[ENGINE]()
+    print(f"Modelo batch cargado en {time.time() - _t0:.2f}s.", flush=True)
+else:
+    print("Batch desactivado: /v1/audio/transcriptions responde 503.", flush=True)
 
 if STREAM_ENGINE not in ("parakeet", "tinyasr"):
     raise SystemExit(f"PARAKEET_STREAM_ENGINE inválido: {STREAM_ENGINE!r} (opciones: parakeet, tinyasr)")
@@ -485,6 +491,8 @@ else:
 
 @app.post("/v1/audio/transcriptions")
 def transcriptions():
+    if engine is None:
+        return jsonify({"error": "batch desactivado (PARAKEET_ENGINE=none)"}), 503
     f = request.files.get("file")
     if f is None:
         return jsonify({"error": "missing 'file'"}), 400
