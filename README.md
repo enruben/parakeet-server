@@ -104,6 +104,36 @@ python server.py                  # escucha en 127.0.0.1:8000
 | `TINYASR_CONTEXT` | *(vacío)* | `context=` | Vocabulario propio para sesgar el reconocimiento (nombres, siglas), texto libre. |
 | `TINYASR_CONTEXT_SCORE` | `1.5` | — | Peso de ese sesgo. |
 
+### Cambiar de motor de streaming
+
+El motor se elige al arrancar el servidor; el cliente no necesita saber cuál es
+(turbo-whisper aplica `backspace` si llega). Tres formas:
+
+**1. Servicio systemd (quadlet).** En `~/.config/containers/systemd/parakeet.container`
+descomenta `Environment=PARAKEET_STREAM_ENGINE=tinyasr` (y los `TINYASR_*` que
+quieras), y después:
+
+```bash
+./download-model.sh                       # baja models/tinyasr/ si no está
+./container.sh build                      # la imagen incluye libtinyasr.so
+systemctl --user daemon-reload && systemctl --user restart parakeet.service
+curl -s http://127.0.0.1:8000/health      # "stream": {"engine": "tinyasr", ...}
+```
+
+Para volver a Nemotron, comenta esa línea y repite los dos últimos pasos.
+
+**2. `container.sh`:** `PARAKEET_STREAM_ENGINE=tinyasr ./container.sh run`.
+
+**3. Los dos a la vez**, para comparar sin tocar producción: una segunda instancia
+en otro puerto, y en el cliente se cambia solo `stream_url`.
+
+```bash
+NAME=parakeet-tinyasr HOST_PORT=8001 PARAKEET_STREAM_ENGINE=tinyasr ./container.sh run
+# turbo-whisper: "stream_url": "ws://localhost:8001/v1/audio/stream"
+```
+
+Cada instancia carga su modelo batch (~1 GB) además del de streaming.
+
 Build: `TINYASR_REFRESH` (build-arg, por defecto `2560` = re-decodificar cada 0,16 s;
 `5120` = 0,32 s como upstream, −6 % de CPU) → `TINYASR_REFRESH=5120 ./container.sh build`.
 
